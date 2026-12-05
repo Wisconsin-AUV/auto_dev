@@ -1,6 +1,6 @@
 import rclpy
 from rclpy.node import Node
-from mavros_msgs.msg import ManualControl
+from mavros_msgs.msg import ManualControl, PositionTarget, State
 from std_msgs.msg import Float32MultiArray
 from collections import deque
 import time
@@ -16,7 +16,8 @@ JOYSTICK_TIMEOUT = 0.3   # s; treat hat as released if /joystick goes stale
 MOVE_TIMEOUT = 2.0       # s; give up waiting for a MOVE's OK
 # USB vendor IDs a Pico may enumerate with
 PICO_VIDS = (0x2E8A, 0x239A)
-
+GUIDED_SPEED = 1.0
+GUIDED_YAW_RATE = 1.0
 
 def find_pico_port():
     for p in list_ports.comports():
@@ -64,9 +65,14 @@ class XboxController(Node):
             self.ser.reset_input_buffer()
             self.send('OFF')
             self.send(f'SPEED {STEP_SPEED}')
+        
+        self.mode = ''
 
-        self.cmd_pub = self.create_publisher(ManualControl, 'mavros/manual_control/send', 10)
+        self.state_sub = self.create_subscription(State, 'mavros/state', self.state_cb, 10)
         self.xbox_sub = self.create_subscription(Float32MultiArray, '/joystick', self.xbox_cb, 10)
+
+        self.guided_pub = self.create_publisher(PositionTarget, 'mavros/setpoint_raw/local', 10)
+        self.cmd_pub = self.create_publisher(ManualControl, 'mavros/manual_control/send', 10)
         self.timer = self.create_timer(0.05, self.command_loop)
         self.step_timer = self.create_timer(0.01, self.stepper_loop)  # fast so chunks run back-to-back
 
@@ -100,6 +106,11 @@ class XboxController(Node):
                 self.get_logger().warn(f"Pico ({cmd}): {reply}")
 
     # ---------- joystick ----------
+    def state_cb(self, msg):
+        if msg.mode != self.mode:
+            self.get_logger().info(f"Mode: {self.mode or '?'} -> {msg.mode}")
+            self.mode = msg.mode
+        
     def xbox_cb(self, msg):
         d = msg.data
         if len(d) <= max(SOL_BUTTONS) + 2:
@@ -141,12 +152,23 @@ class XboxController(Node):
             self.move_sent_at = now
 
     def command_loop(self):
-        cmd = ManualControl()
-        cmd.x = self.linear_x * 1000 * 0.5
-        cmd.y = self.linear_y * 1000 * 0.5
-        cmd.z = 500 + (self.linear_z * 500 * 0.5)
-        cmd.r = self.yaw * 1000 * 0.5
-        self.cmd_pub.publish(cmd)
+        if self.mode == 'GUIDED':
+            cmd = PositionTarget()
+            cmd.header.stamp = self.get_clock().now().to_msg()
+            cmd.coordinate_frame = PositionTarget.FRAME_BODY_NED   # 8, same as your WASD node
+            cmd.type_mask = 1991                                   # only vel xyz + yaw rate
+            cmd.velocity.x = self.linear_x * GUIDED_SPEED
+            cmd.velocity.y = -self.linear_y * GUIDED_SPEED
+            cmd.velocity.z = self.linear_z * GUIDED_SPEED
+            cmd.yaw_rate = -self.yaw * GUIDED_YAW_RATE
+            self.guided_pub.publish(cmd)
+        else:
+            cmd = ManualControl()
+            cmd.x = self.linear_x * 1000 * 0.5
+            cmd.y = self.linear_y * 1000 * 0.5
+            cmd.z = 500 + (self.linear_z * 500 * 0.5)
+            cmd.r = self.yaw * 1000 * 0.5
+            self.cmd_pub.publish(cmd)
 
     def destroy_node(self):
         try:
