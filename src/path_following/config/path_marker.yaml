@@ -1,0 +1,9 @@
+# Detector settings for the path marker node. The image topic is set in the launch file (image_topic:=...).
+# Hue is OpenCV hue, 0-179. The path marker is orange; the gate and slalom pipes are red, so hue stops short of red.
+path_marker:
+  ros__parameters:
+    hsv_low: [8, 70, 45]        # lowest hue, saturation, value that counts as orange
+    hsv_high: [50, 255, 255]    # highest ... (yellow-orange, what orange looks like through water)
+    morph_close: 7              # fill small holes in the marker (kernel pixels, 0 = off)
+    morph_open: 3               # remove specks (kernel pixels, 0 = off)
+    min_area_px: 150            # ignore orange blobs smaller than this
