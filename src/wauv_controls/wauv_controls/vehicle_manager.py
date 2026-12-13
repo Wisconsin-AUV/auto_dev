@@ -5,7 +5,10 @@ Description: ROS2 node to wait for vehicle status and manage AUV operation
 """
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Bool
+from geometry_msgs.msg import PoseStamped
+from geographic_msgs.msg import GeoPointStamped
 
 
 from mavros_msgs.srv import CommandBool
@@ -42,6 +45,19 @@ class VehicleManager(Node):
             10
         )
 
+        self.pose_sub = self.create_subscription(
+            PoseStamped,
+            '/mavros/local_position/pose',
+            self.pose_callback,
+            qos_profile_sensor_data
+        )
+
+        self.origin_pub = self.create_publisher(
+            GeoPointStamped,
+            '/mavros/global_position/set_gp_origin',
+            10
+        )
+
         self.get_logger().info("Waiting for MAVROS services...")
         self.arm_client.wait_for_service()
         self.mode_client.wait_for_service()
@@ -57,11 +73,13 @@ class VehicleManager(Node):
         self.mode_request_sent = False
         self.arm_request_sent = False
 
-        # NEW: what we WANT the vehicle to be. Change these two variables
-        # (e.g. target_mode = "GUIDED", or target_armed = False) and the
-        # main loop will drive the vehicle there.
         self.target_mode = "ALT_HOLD"
         self.target_armed = True
+
+        # EKF needs to have a position set (without GPS) for relative positioning
+        self.origin_lat = 67.0
+        self.origin_lon = 69.0
+        self.have_position = False
 
         # main loop (now also does the mode/arm retries)
         self.timer = self.create_timer(
@@ -105,11 +123,26 @@ class VehicleManager(Node):
     def state_callback(self, msg):
         self.state = msg
 
+    def pose_callback(self, msg):
+        self.have_position = True
+
+    def send_origin(self):
+        msg = GeoPointStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.position.latitude = self.origin_lat
+        msg.position.longitude = self.origin_lon
+        msg.position.altitude = 0.0
+        self.origin_pub.publish(msg)
+
     def manager_loop(self):
         # wait for FCU connection
         if not self.state.connected:
             self.get_logger().info("Waiting for FCU...")
             return
+
+        # keep sending the origin until the EKF reports a position
+        if not self.have_position:
+            self.send_origin()
 
         # 1) disarm always goes first, whatever the mode is
         if self.state.armed and not self.target_armed:
@@ -117,7 +150,10 @@ class VehicleManager(Node):
 
         # 2) get into the target mode
         elif self.state.mode != self.target_mode:
-            self.set_mode(self.target_mode)
+            if self.target_mode == "GUIDED" and not self.have_position:
+                self.get_logger().warn("GUIDED needs an EKF position, waiting...")
+            else:
+                self.set_mode(self.target_mode)
 
         # 3) mode is right: arm if we want to be armed
         elif not self.state.armed and self.target_armed:
