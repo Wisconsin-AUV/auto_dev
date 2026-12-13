@@ -18,6 +18,7 @@ MOVE_TIMEOUT = 2.0       # s; give up waiting for a MOVE's OK
 PICO_VIDS = (0x2E8A, 0x239A)
 GUIDED_SPEED = 1.0
 GUIDED_YAW_RATE = 1.0
+STICK_DEADBAND = 0.1
 
 def find_pico_port():
     for p in list_ports.comports():
@@ -152,7 +153,19 @@ class XboxController(Node):
             self.move_sent_at = now
 
     def command_loop(self):
+
+        if time.monotonic() - self.last_joy_time > JOYSTICK_TIMEOUT:
+            self.linear_x = 0.0
+            self.linear_y = 0.0
+            self.linear_z = 0.0
+            self.yaw = 0.0
+
         if self.mode == 'GUIDED':
+            # only send when a stick is pushed, so gate_task can drive
+            sticks = [self.linear_x, self.linear_y, self.linear_z, self.yaw]
+            if max(abs(s) for s in sticks) < STICK_DEADBAND:
+                return
+
             cmd = PositionTarget()
             cmd.header.stamp = self.get_clock().now().to_msg()
             cmd.coordinate_frame = PositionTarget.FRAME_BODY_NED   # 8, same as your WASD node
