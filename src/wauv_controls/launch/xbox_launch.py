@@ -41,6 +41,13 @@ def generate_launch_description():
             output='screen',
         ),
 
+        Node(
+            package='wauv_perception',
+            executable='yolo_detector',
+            name='yolo_detector',
+            output='screen'
+        ),
+
         # Node(
         #     package='wauv_controls',
         #     executable='dropper',
