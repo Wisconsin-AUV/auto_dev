@@ -7,6 +7,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Bool
+from std_srvs.srv import Trigger
 from geometry_msgs.msg import PoseStamped
 from geographic_msgs.msg import GeoPointStamped
 
@@ -45,6 +46,8 @@ class VehicleManager(Node):
             10
         )
 
+        # the EKF's position estimate. If this topic is publishing,
+        # ArduSub has a position and will accept GUIDED.
         self.pose_sub = self.create_subscription(
             PoseStamped,
             '/mavros/local_position/pose',
@@ -52,6 +55,7 @@ class VehicleManager(Node):
             qos_profile_sensor_data
         )
 
+        # there is no GPS underwater, so we tell the EKF where "zero" is.
         self.origin_pub = self.create_publisher(
             GeoPointStamped,
             '/mavros/global_position/set_gp_origin',
@@ -73,13 +77,23 @@ class VehicleManager(Node):
         self.mode_request_sent = False
         self.arm_request_sent = False
 
+        # what we WANT the vehicle to be. Change these two variables
+        # (e.g. target_mode = "GUIDED", or target_armed = False) and the
+        # main loop will drive the vehicle there.
         self.target_mode = "ALT_HOLD"
-        self.target_armed = True
+        self.target_armed = False   # start disarmed; wait for /wauv/arm or /wauv/engage
 
-        # EKF needs to have a position set (without GPS) for relative positioning
-        self.origin_lat = 67.0
-        self.origin_lon = 69.0
+        # EKF origin (any fixed point, ideally your pool) and whether
+        # the EKF has started reporting a position yet
+        self.origin_lat = 47.0
+        self.origin_lon = 8.0
         self.have_position = False
+
+        # services other nodes call to change the targets
+        self.create_service(Trigger, '/wauv/arm', self.arm_request)        # manual driving
+        self.create_service(Trigger, '/wauv/engage', self.engage_request)  # autonomy
+        self.create_service(Trigger, '/wauv/hold', self.hold_request)      # pilot takes over
+        self.create_service(Trigger, '/wauv/disarm', self.disarm_request)  # kill
 
         # main loop (now also does the mode/arm retries)
         self.timer = self.create_timer(
@@ -112,13 +126,43 @@ class VehicleManager(Node):
     def arm_response(self, future):
         res = future.result()
 
-        if self.state.armed:
-            self.get_logger().info("Vehicle confirmed as armed")
-            self.vehicle_ready = True
-            self.arm_request_sent = False
+        if res is not None and res.success:
+            self.get_logger().info(f"Arm request accepted (armed={self.target_armed})")
         else:
-            self.get_logger().warn("Arming failed")
-            self.arm_request_sent = False  # allow retry
+            self.get_logger().warn("Arm request rejected, will retry")
+        self.arm_request_sent = False  # allow retry
+
+    # ---- service callbacks. Each one only changes the targets;
+    # ---- manager_loop does the actual work on its next pass.
+    def arm_request(self, req, res):
+        self.target_mode = "ALT_HOLD"
+        self.target_armed = True
+        res.success = True
+        res.message = "arming in ALT_HOLD"
+        return res
+
+    def engage_request(self, req, res):
+        if not self.have_position:
+            res.success = False
+            res.message = "no EKF position yet, GUIDED would be rejected"
+            return res
+        self.target_mode = "GUIDED"
+        self.target_armed = True
+        res.success = True
+        res.message = "arming in GUIDED"
+        return res
+
+    def hold_request(self, req, res):
+        self.target_mode = "ALT_HOLD"   # armed state unchanged
+        res.success = True
+        res.message = "switching to ALT_HOLD"
+        return res
+
+    def disarm_request(self, req, res):
+        self.target_armed = False
+        res.success = True
+        res.message = "disarming"
+        return res
 
     def state_callback(self, msg):
         self.state = msg
@@ -150,6 +194,7 @@ class VehicleManager(Node):
 
         # 2) get into the target mode
         elif self.state.mode != self.target_mode:
+            # GUIDED is rejected without a position, so don't spam it
             if self.target_mode == "GUIDED" and not self.have_position:
                 self.get_logger().warn("GUIDED needs an EKF position, waiting...")
             else:
