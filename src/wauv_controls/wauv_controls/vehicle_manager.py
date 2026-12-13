@@ -57,14 +57,13 @@ class VehicleManager(Node):
         self.mode_request_sent = False
         self.arm_request_sent = False
 
-        # timers to manage retry procedure
-        self.mode_timer = self.create_timer(1.0, self.retry_mode)
-        self.arm_timer = self.create_timer(1.0, self.retry_arm)
+        # NEW: what we WANT the vehicle to be. Change these two variables
+        # (e.g. target_mode = "GUIDED", or target_armed = False) and the
+        # main loop will drive the vehicle there.
+        self.target_mode = "ALT_HOLD"
+        self.target_armed = True
 
-        self.target_mode = "MANUAL"
-
-
-        # main loop
+        # main loop (now also does the mode/arm retries)
         self.timer = self.create_timer(
             1.0,
             self.manager_loop
@@ -81,23 +80,13 @@ class VehicleManager(Node):
         res = future.result()
 
         if self.state.mode == self.target_mode:
-            self.get_logger().info("Mode confirmed ", self.target_mode)
+            self.get_logger().info(f"Mode confirmed {self.target_mode}")
         else:
             self.get_logger().warn("Mode request sent but not yet active")
 
-    def retry_mode(self):
-        if not self.state.connected:
-            return
-        
-        if self.state.mode == self.target_mode:
-            return
-        
-        # try again
-        self.set_mode(self.target_mode)
-
-    def arm_vehicle(self):
+    def arm_vehicle(self, value=True):
         req = CommandBool.Request()
-        req.value = True
+        req.value = value  # True = arm, False = disarm
 
         future = self.arm_client.call_async(req)
         future.add_done_callback(self.arm_response)
@@ -113,19 +102,6 @@ class VehicleManager(Node):
             self.get_logger().warn("Arming failed")
             self.arm_request_sent = False  # allow retry
 
-    def retry_arm(self):
-        if not self.state.connected:
-            return
-        
-        # must be guided before armed
-        if self.state.mode != self.target_mode:
-            return
-        
-        if not self.state.armed:
-            self.vehicle_ready = False
-            self.arm_vehicle()
-            self.arm_request_sent = True
-
     def state_callback(self, msg):
         self.state = msg
 
@@ -134,6 +110,18 @@ class VehicleManager(Node):
         if not self.state.connected:
             self.get_logger().info("Waiting for FCU...")
             return
+
+        # 1) disarm always goes first, whatever the mode is
+        if self.state.armed and not self.target_armed:
+            self.arm_vehicle(False)
+
+        # 2) get into the target mode
+        elif self.state.mode != self.target_mode:
+            self.set_mode(self.target_mode)
+
+        # 3) mode is right: arm if we want to be armed
+        elif not self.state.armed and self.target_armed:
+            self.arm_vehicle(True)
 
         self.vehicle_ready = (
             self.state.connected and
