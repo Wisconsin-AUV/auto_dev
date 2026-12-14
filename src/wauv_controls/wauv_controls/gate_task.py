@@ -45,6 +45,7 @@ class GateTask(Node):
         self.odom_time = 0.0
         self.state = 'START'
         self.state_time = time.time()
+        self.pass_count = 0
         self.create_timer(0.05, self.loop)  # 20 Hz
 
     def state_cb(self, msg):
@@ -104,10 +105,10 @@ class GateTask(Node):
                 next_state = 'SURFACE'
 
         elif self.state == 'APPROACH':
-            if not see_gate:
-                next_state = 'SEARCH'
-            elif self.gate.x < PASS_DIST:
+            if self.gate.x < PASS_DIST:
                 next_state = 'PASS'
+            elif not see_gate:
+                next_state = 'SEARCH'
             else:
                 angle = math.atan2(self.gate.y, self.gate.x)  # + = gate on the left
                 turn = max(-0.5, min(0.5, 0.8 * angle))
@@ -117,7 +118,13 @@ class GateTask(Node):
         elif self.state == 'PASS':
             forward = FORWARD
             if t > PASS_TIME:
-                next_state = 'SURFACE'
+                if self.pass_count >= 2:
+                    next_state = 'SURFACE'
+                    self.pass_count = 0
+                else:
+                    next_state = 'DIVE'
+                    self.pass_count += 1
+                    self.get_logger().info(f'PASS COUNT: {self.pass_count}')
 
         elif self.state == 'SURFACE':
             up = 0.3
