@@ -18,7 +18,7 @@ MOVE_TIMEOUT = 2.0       # s; give up waiting for a MOVE's OK
 PICO_VIDS = (0x2E8A, 0x239A)
 GUIDED_SPEED = 1.0
 GUIDED_YAW_RATE = 1.0
-STICK_DEADBAND = 0.1
+STICK_DEADBAND = 0.1     # NEW: in GUIDED, sticks below this count as "not touched"
 
 def find_pico_port():
     for p in list_ports.comports():
@@ -43,6 +43,7 @@ class XboxController(Node):
 
         self.jog_dir = 0
         self.last_joy_time = 0.0
+        self.stick_time = 0.0         # last time a stick was pushed (GUIDED)
         self.pending = deque()        # commands awaiting a reply, in send order
         self.move_pending = False
         self.move_sent_at = 0.0
@@ -153,7 +154,7 @@ class XboxController(Node):
             self.move_sent_at = now
 
     def command_loop(self):
-
+        # NEW: /joystick went stale (laptop or tether dropped) -> stop thrusters
         if time.monotonic() - self.last_joy_time > JOYSTICK_TIMEOUT:
             self.linear_x = 0.0
             self.linear_y = 0.0
@@ -161,9 +162,22 @@ class XboxController(Node):
             self.yaw = 0.0
 
         if self.mode == 'GUIDED':
-            # only send when a stick is pushed, so gate_task can drive
+            # NEW: always send NEUTRAL manual control. ArduSub disarms after 3 s
+            # without it (FS_PILOT_INPUT=2 default), in every mode, GUIDED included.
+            neutral = ManualControl()
+            neutral.z = 500.0
+            self.cmd_pub.publish(neutral)
+
+            # NEW: only send velocity when a stick is pushed, so gate_task can drive
             sticks = [self.linear_x, self.linear_y, self.linear_z, self.yaw]
-            if max(abs(s) for s in sticks) < STICK_DEADBAND:
+            now = time.monotonic()
+            if max(abs(s) for s in sticks) >= STICK_DEADBAND:
+                self.stick_time = now
+            elif now - self.stick_time < 0.5:
+                # just let go: send zeros for 0.5 s. ArduSub keeps the last
+                # yaw rate forever otherwise (only velocity times out, after 3 s).
+                self.linear_x = self.linear_y = self.linear_z = self.yaw = 0.0
+            else:
                 return
 
             cmd = PositionTarget()

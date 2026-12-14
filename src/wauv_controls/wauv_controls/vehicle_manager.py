@@ -184,9 +184,11 @@ class VehicleManager(Node):
             self.get_logger().info("Waiting for FCU...")
             return
 
-        # keep sending the origin until the EKF reports a position
-        if not self.have_position:
-            self.send_origin()
+        # send the origin every second. ArduSub keeps the first one and ignores
+        # the rest. Don't stop when a position shows up: with ZED odometry the
+        # EKF can report a position before it has an origin, and 4.8 won't arm
+        # without one.
+        self.send_origin()
 
         # 1) disarm always goes first, whatever the mode is
         if self.state.armed and not self.target_armed:
