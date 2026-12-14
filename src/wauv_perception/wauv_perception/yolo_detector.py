@@ -20,6 +20,7 @@ JPEG_QUALITY = 70
 
 GREEN = (0, 255, 0)
 RED = (0, 0, 255)
+GATE_CLASS = 0   # gate_sos (1 = gate_hammer, 2 = bins, 3 = bin_blood, 4 = bin_fire)
 
 
 class YoloDetectorZedNative(Node):
@@ -170,7 +171,8 @@ class YoloDetectorZedNative(Node):
                 draws.append((x1, y1, x2, y2, RED, f'{class_id} {score:.0f} no depth'))
                 continue
 
-            if best is None or score > best[0]:
+            # only the gate symbol is published; other classes are still drawn
+            if class_id == GATE_CLASS and (best is None or score > best[0]):
                 best = (score, x, y, z)
 
             self.get_logger().info(f'{class_id} {score:.2f}: x={x:.2f} y={y:.2f} z={z:.2f}')
@@ -250,3 +252,4 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+
