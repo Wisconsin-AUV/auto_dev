@@ -5,3 +5,5 @@ log/
 .vscode
 __pycache__/
 
+src/wauv_perception/models/**/*.pt
+src/wauv_perception/models/**/*.onnx
