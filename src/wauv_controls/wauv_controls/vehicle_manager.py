@@ -3,18 +3,20 @@ Filename: vehicle_manager.py
 Author: Keiji Toriumi
 Description: ROS2 node to wait for vehicle status and manage AUV operation
 """
+import time
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
+from rcl_interfaces.msg import SetParametersResult
 from std_msgs.msg import Bool
-from std_srvs.srv import Trigger
 from geometry_msgs.msg import PoseStamped
 from geographic_msgs.msg import GeoPointStamped
-
-
 from mavros_msgs.srv import CommandBool
 from mavros_msgs.srv import SetMode
 from mavros_msgs.msg import State
+
+POSITION_TIMEOUT = 2.0
 
 class VehicleManager(Node):
 
@@ -77,25 +79,24 @@ class VehicleManager(Node):
         self.mode_request_sent = False
         self.arm_request_sent = False
 
-        # what we WANT the vehicle to be. Change these two variables
-        # (e.g. target_mode = "GUIDED", or target_armed = False) and the
-        # main loop will drive the vehicle there.
-        self.target_mode = "ALT_HOLD"
-        self.target_armed = False   # start disarmed; wait for /wauv/arm or /wauv/engage
+        # target state for vehicle, to be controlled externally
+        self.declare_parameter('mode', 'ALT_HOLD')
+        self.declare_parameter('armed', False)
+        self.target_mode = self.get_parameter('mode').value
+        self.target_armed = self.get_parameter('armed').value
 
-        # EKF origin (any fixed point, ideally your pool) and whether
-        # the EKF has started reporting a position yet
+        self.mode_pending = True
+        self.arm_pending = True
+        self.syncing = False
+
+        # EKF origin
         self.origin_lat = 47.0
         self.origin_lon = 8.0
-        self.have_position = False
+        self.last_pose_time = 0.0
 
-        # services other nodes call to change the targets
-        self.create_service(Trigger, '/wauv/arm', self.arm_request)        # manual driving
-        self.create_service(Trigger, '/wauv/engage', self.engage_request)  # autonomy
-        self.create_service(Trigger, '/wauv/hold', self.hold_request)      # pilot takes over
-        self.create_service(Trigger, '/wauv/disarm', self.disarm_request)  # kill
+        self.add_on_set_parameters_callback(self.param_callback)
 
-        # main loop (now also does the mode/arm retries)
+        # main loop
         self.timer = self.create_timer(
             1.0,
             self.manager_loop
@@ -132,43 +133,33 @@ class VehicleManager(Node):
             self.get_logger().warn("Arm request rejected, will retry")
         self.arm_request_sent = False  # allow retry
 
-    # ---- service callbacks. Each one only changes the targets;
+    # ---- parameter callback. It only changes the targets;
     # ---- manager_loop does the actual work on its next pass.
-    def arm_request(self, req, res):
-        self.target_mode = "ALT_HOLD"
-        self.target_armed = True
-        res.success = True
-        res.message = "arming in ALT_HOLD"
-        return res
+    def param_callback(self, params):
+        if self.syncing:
+            return SetParametersResult(successful=True)
+        for p in params:
+            if p.name == 'mode':
+                self.target_mode = p.value
+                self.mode_pending = True
+            elif p.name == 'armed':
+                self.target_armed = p.value
+                self.arm_pending = True
+        return SetParametersResult(successful=True)
 
-    def engage_request(self, req, res):
-        if not self.have_position:
-            res.success = False
-            res.message = "no EKF position yet, GUIDED would be rejected"
-            return res
-        self.target_mode = "GUIDED"
-        self.target_armed = True
-        res.success = True
-        res.message = "arming in GUIDED"
-        return res
-
-    def hold_request(self, req, res):
-        self.target_mode = "ALT_HOLD"   # armed state unchanged
-        res.success = True
-        res.message = "switching to ALT_HOLD"
-        return res
-
-    def disarm_request(self, req, res):
-        self.target_armed = False
-        res.success = True
-        res.message = "disarming"
-        return res
+    def follow(self, name, value):
+        self.syncing = True
+        self.set_parameters([Parameter(name, value=value)])
+        self.syncing = False
 
     def state_callback(self, msg):
         self.state = msg
 
     def pose_callback(self, msg):
-        self.have_position = True
+        self.last_pose_time = time.monotonic()
+
+    def have_position(self):
+        return time.monotonic() - self.last_pose_time < POSITION_TIMEOUT
 
     def send_origin(self):
         msg = GeoPointStamped()
@@ -190,21 +181,35 @@ class VehicleManager(Node):
         # without one.
         self.send_origin()
 
+        if self.state.mode == self.target_mode:
+            self.mode_pending = False
+        if self.state.armed == self.target_armed:
+            self.arm_pending = False
+
         # 1) disarm always goes first, whatever the mode is
         if self.state.armed and not self.target_armed:
             self.arm_vehicle(False)
 
         # 2) get into the target mode
         elif self.state.mode != self.target_mode:
+            if not self.mode_pending:
+                self.get_logger().warn(f"Vehicle changed to {self.state.mode}; following it")
+                self.target_mode = self.state.mode
+                self.follow('mode', self.target_mode)
             # GUIDED is rejected without a position, so don't spam it
-            if self.target_mode == "GUIDED" and not self.have_position:
-                self.get_logger().warn("GUIDED needs an EKF position, waiting...")
+            elif self.target_mode == "GUIDED" and not self.have_position():
+                self.get_logger().warn("GUIDED needs an EKF position, check ZED/EKF, waiting...")
             else:
                 self.set_mode(self.target_mode)
 
         # 3) mode is right: arm if we want to be armed
         elif not self.state.armed and self.target_armed:
-            self.arm_vehicle(True)
+            if not self.arm_pending:
+                self.get_logger().warn("Vehicle disarmed on its own; set armed true to re-arm")
+                self.target_armed = False
+                self.follow('armed', False)
+            else:
+                self.arm_vehicle(True)
 
         self.vehicle_ready = (
             self.state.connected and
