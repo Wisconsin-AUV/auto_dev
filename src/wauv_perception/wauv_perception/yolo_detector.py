@@ -39,13 +39,13 @@ class YoloDetectorZedNative(Node):
             f'model={self.model_name} stream={self.stream}')
 
         init_params = sl.InitParameters()
-        init_params.depth_mode = sl.DEPTH_MODE.NEURAL
+        init_params.depth_mode = sl.DEPTH_MODE.NEURAL_LIGHT
         init_params.coordinate_units = sl.UNIT.METER
         # ROS convention (REP-103): x forward, y left, z up.
         init_params.coordinate_system = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Z_UP_X_FWD
         init_params.depth_maximum_distance = 10.0
         init_params.camera_fps = 15
-        init_params.camera_resolution = sl.RESOLUTION.HD1080
+        init_params.camera_resolution = sl.RESOLUTION.SVGA
         if self.svo_file:
             init_params.set_from_svo_file(self.svo_file)
             init_params.svo_real_time_mode = True
