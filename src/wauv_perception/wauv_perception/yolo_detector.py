@@ -1,7 +1,9 @@
 import faulthandler
 import socket
 import os
+import threading
 import time
+import traceback
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import pyzed.sl as sl
@@ -21,6 +23,17 @@ JPEG_QUALITY = 70
 GREEN = (0, 255, 0)
 RED = (0, 0, 255)
 GATE_CLASS = 0   # gate_sos (1 = gate_hammer, 2 = bins, 3 = bin_blood, 4 = bin_fire)
+
+CAMERA_FPS = 30
+MAX_LAT_S = 0.150        # frame older than this = backlog -> skip heavy work so the queue drains
+SETTLE_S = 2.0           # don't publish odometry until tracking has been OK this long
+STREAM_EVERY = 3         # send every Nth frame to the laptop (30/3 = 10 Hz)
+
+# Fixed measurement noise sent to the EKF. ZED's own covariance is accumulated drift
+# (it only grows), which is the wrong quantity for the EKF. Tune these, not the ZED values.
+POS_VAR = 0.01           # m^2   -> 10 cm sigma
+ANG_VAR = 0.0025         # rad^2 -> ~3 deg sigma
+POSE_COV = np.diag([POS_VAR] * 3 + [ANG_VAR] * 3).flatten().tolist()
 
 
 class YoloDetectorZedNative(Node):
@@ -43,8 +56,8 @@ class YoloDetectorZedNative(Node):
         init_params.coordinate_units = sl.UNIT.METER
         # ROS convention (REP-103): x forward, y left, z up.
         init_params.coordinate_system = sl.COORDINATE_SYSTEM.RIGHT_HANDED_Z_UP_X_FWD
-        init_params.depth_maximum_distance = 10.0
-        init_params.camera_fps = 15
+        init_params.depth_maximum_distance = 8.0
+        init_params.camera_fps = CAMERA_FPS
         init_params.camera_resolution = sl.RESOLUTION.SVGA
         if self.svo_file:
             init_params.set_from_svo_file(self.svo_file)
@@ -72,6 +85,7 @@ class YoloDetectorZedNative(Node):
             tracking_params.enable_imu_fusion = True
             tracking_params.set_floor_as_origin = False
             tracking_params.enable_area_memory = False
+            tracking_params.set_gravity_as_origin = True     # world z = up (start the sub level!)
             tracking_params.mode = sl.POSITIONAL_TRACKING_MODE.GEN_3
             err = self.zed.enable_positional_tracking(tracking_params)
             if err != sl.ERROR_CODE.SUCCESS:
@@ -85,7 +99,9 @@ class YoloDetectorZedNative(Node):
             if err != sl.ERROR_CODE.SUCCESS:
                 raise RuntimeError(f'Recording Enable Error: {err}')
         self.pose = sl.Pose()
+        self.cam_pose = sl.Pose()
         self.last_track_state = None
+        self.ok_since = None
 
         # ---- YOLO (only loaded when yolo:=true) ----
         if self.yolo:
@@ -119,15 +135,70 @@ class YoloDetectorZedNative(Node):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         if self.vslam:
             self.odom_pub = self.create_publisher(Odometry, '/mavros/odometry/out', 10)
-        self.timer = self.create_timer(0.05, self.timer_callback)  # 20 Hz
 
+        # Stats, printed once per second by the executor (main thread)
+        self.n_pub = self.n_stale = self.n_err = 0
+
+        # The grab loop runs in its own thread at camera rate. No other grab() caller!
+        self.frame_i = 0
+        self.running = True
+        self.grab_thread = threading.Thread(target=self.grab_loop, daemon=True)
+        self.grab_thread.start()
+
+    # ---------------- loop ----------------
+    def grab_loop(self):
+        while self.running and rclpy.ok():
+            try:
+                self.process_frame()
+            except Exception:
+                # Never let one bad frame kill the thread silently (VO would just stop).
+                self.n_err += 1
+                self.get_logger().error(traceback.format_exc())
+                time.sleep(0.05)
+
+
+    def process_frame(self):
+        err = self.zed.grab(self.runtime_params)
+        if err == sl.ERROR_CODE.END_OF_SVOFILE_REACHED:
+            # Loop the recording and reset tracking so odometry doesn't jump.
+            self.get_logger().info('End of SVO, looping to frame 0')
+            self.zed.set_svo_position(0)
+            if self.vslam:
+                self.zed.reset_positional_tracking(sl.Transform())
+                self.ok_since = None
+            return
+        if err != sl.ERROR_CODE.SUCCESS:
+            return
+
+        # Stale frame -> skip the heavy work so the next grab comes sooner and the queue drains.
+        # Tracking still runs inside grab(), so nothing is lost for VSLAM.
+        lat_s = (self.zed.get_timestamp(sl.TIME_REFERENCE.CURRENT).get_nanoseconds()
+                 - self.zed.get_timestamp(sl.TIME_REFERENCE.IMAGE).get_nanoseconds()) / 1e9
+        if lat_s > MAX_LAT_S:
+            self.n_stale += 1
+            return
+
+        if self.vslam:
+            self.publish_pose()          # the ONLY place odometry is published
+        draws = self.run_yolo() if self.yolo else []
+        self.frame_i += 1
+        if self.stream and self.frame_i % STREAM_EVERY == 0:
+            self.send_stream(draws)
+
+    # ---------------- odometry ----------------
     def publish_pose(self):
         state = self.zed.get_position(self.pose, sl.REFERENCE_FRAME.WORLD)
         if state != self.last_track_state:
             self.get_logger().info(f'Tracking state: {state}')
             self.last_track_state = state
         if state != sl.POSITIONAL_TRACKING_STATE.OK:
+            self.ok_since = None
             return
+        now = time.monotonic()
+        if self.ok_since is None:
+            self.ok_since = now
+        if now - self.ok_since < SETTLE_S:
+            return                       # let gravity alignment settle before the EKF sees it
 
         t = self.pose.get_translation(sl.Translation()).get()
         q = self.pose.get_orientation(sl.Orientation()).get()
@@ -139,15 +210,18 @@ class YoloDetectorZedNative(Node):
         msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z = map(float, t)
         (msg.pose.pose.orientation.x, msg.pose.pose.orientation.y,
          msg.pose.pose.orientation.z, msg.pose.pose.orientation.w) = map(float, q)
-        msg.pose.covariance = [float(c) for c in self.pose.pose_covariance]
+        msg.pose.covariance = POSE_COV # not using zed sdk's covariance cause it was literally at like fucking 6 meters in logs
 
-        tw = self.pose.twist
+        self.zed.get_position(self.cam_pose, sl.REFERENCE_FRAME.CAMERA)
+        tw = [float(v) for v in self.cam_pose.twist]
         (msg.twist.twist.linear.x, msg.twist.twist.linear.y, msg.twist.twist.linear.z,
          msg.twist.twist.angular.x, msg.twist.twist.angular.y, msg.twist.twist.angular.z) = map(float, tw)
-        msg.twist.covariance = [float(c) for c in self.pose.twist_covariance]
+        msg.twist.covariance = [float(c) for c in self.cam_pose.twist_covariance] # ardusub wont use this https://ardupilot.org/dev/docs/mavlink-nongps-position-estimation.html
 
         self.odom_pub.publish(msg)
+        self.n_pub += 1
 
+    # ---------------- detection ----------------
     def run_yolo(self):
         """Run detection, publish best valid detection. Returns list of
         (x1, y1, x2, y2, color, label) in full-res image pixels for drawing."""
@@ -175,7 +249,8 @@ class YoloDetectorZedNative(Node):
             if class_id == GATE_CLASS and (best is None or score > best[0]):
                 best = (score, x, y, z)
 
-            self.get_logger().info(f'{class_id} {score:.2f}: x={x:.2f} y={y:.2f} z={z:.2f}')
+            # debug, not info: at 30 Hz info-level logging per object slows the loop
+            self.get_logger().debug(f'{class_id} {score:.2f}: x={x:.2f} y={y:.2f} z={z:.2f}')
             draws.append((x1, y1, x2, y2, GREEN,
                           f'{class_id} {score:.0f} | {x:.2f} {y:.2f} {z:.2f}m'))
 
@@ -209,25 +284,18 @@ class YoloDetectorZedNative(Node):
         except OSError:
             pass
 
-    def timer_callback(self):
-        err = self.zed.grab(self.runtime_params)
-        if err == sl.ERROR_CODE.END_OF_SVOFILE_REACHED:
-            # Loop the recording and reset tracking so odometry doesn't jump.
-            self.get_logger().info('End of SVO, looping to frame 0')
-            self.zed.set_svo_position(0)
-            if self.vslam:
-                self.zed.reset_positional_tracking(sl.Transform())
-            return
-        if err != sl.ERROR_CODE.SUCCESS:
-            return
-
+    def shutdown(self):
+        # Stop the grab thread BEFORE closing the camera, or grab() races zed.close().
+        self.running = False
+        self.grab_thread.join(timeout=2.0)
+        if not self.svo_file:
+            self.zed.disable_recording()
+        if self.yolo:
+            self.zed.disable_object_detection()
         if self.vslam:
-            self.publish_pose()
-
-        draws = self.run_yolo() if self.yolo else []
-
-        if self.stream:
-            self.send_stream(draws)
+            self.zed.disable_positional_tracking()
+        self.zed.close()
+        self.sock.close()
 
 
 def main(args=None):
@@ -238,18 +306,11 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
-        if not node.svo_file:
-            node.zed.disable_recording()
-        if node.yolo:
-            node.zed.disable_object_detection()
-        if node.vslam:
-            node.zed.disable_positional_tracking()
-        node.zed.close()
-        node.sock.close()
+        node.shutdown()
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
     main()
-
